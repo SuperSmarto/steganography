@@ -1,0 +1,419 @@
+import base64
+from concurrent.futures import ThreadPoolExecutor
+import hashlib
+import io
+import json
+import os
+import secrets
+import threading
+import tkinter as tk
+from tkinter import filedialog, messagebox
+import zlib
+import numpy as np
+from PIL import Image, ImageOps, ImageTk
+
+FIXED_BLOCK_SIZE = 8
+FIXED_STRENGTH = 24.0
+FIXED_WEB_QUALITY = 85
+TOKEN_BYTES = 6
+
+CENTER_FRACTION = 0.25
+MIN_REPEATS = 4
+PREFERRED_MIN_REPEATS = 8
+MAX_REPEATS = 8
+
+
+def prepare_rgb_image(img: Image.Image) -> Image.Image:
+    normalized = ImageOps.exif_transpose(img)
+    if normalized.mode in ("RGBA", "LA") or (normalized.mode == "P" and "transparency" in normalized.info):
+        rgba = normalized.convert("RGBA")
+        background = Image.new("RGBA", rgba.size, (128, 128, 128, 255))
+        return Image.alpha_composite(background, rgba).convert("RGB")
+    if normalized.mode != "RGB":
+        return normalized.convert("RGB")
+    return normalized.copy()
+
+
+def _dct_matrix(n: int) -> np.ndarray:
+    k = np.arange(n, dtype=np.float32)[:, np.newaxis]
+    i = np.arange(n, dtype=np.float32)[np.newaxis, :]
+    mat = np.cos(np.pi * (2.0 * i + 1.0) * k / (2.0 * n))
+    mat[0, :] *= 1.0 / np.sqrt(2.0)
+    mat *= np.sqrt(2.0 / n)
+    return mat
+
+
+def _dwt2_haar_forward(img_2d: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    a = img_2d[0::2, 0::2]
+    b = img_2d[0::2, 1::2]
+    c = img_2d[1::2, 0::2]
+    d = img_2d[1::2, 1::2]
+
+    ll = (a + b + c + d) * 0.5
+    lh = (a - b + c - d) * 0.5
+    hl = (a + b - c - d) * 0.5
+    hh = (a - b - c + d) * 0.5
+    return ll, lh, hl, hh
+
+
+def _dwt2_haar_inverse(ll: np.ndarray, lh: np.ndarray, hl: np.ndarray, hh: np.ndarray) -> np.ndarray:
+    h2, w2 = ll.shape
+    out = np.empty((h2 * 2, w2 * 2), dtype=np.float32)
+
+    out[0::2, 0::2] = (ll + lh + hl + hh) * 0.5
+    out[0::2, 1::2] = (ll - lh + hl - hh) * 0.5
+    out[1::2, 0::2] = (ll + lh - hl - hh) * 0.5
+    out[1::2, 1::2] = (ll - lh - hl + hh) * 0.5
+    return out
+
+
+def _generate_dct_midband_pattern(dct_size: int, seed: int) -> np.ndarray:
+    rng = np.random.default_rng(seed)
+    pat = np.zeros((dct_size, dct_size), dtype=np.float32)
+
+    low_mid_coords = [(0, 1), (1, 0), (1, 1), (0, 2), (2, 0)]
+    for u, v in low_mid_coords:
+        if u < dct_size and v < dct_size:
+            weight = float(rng.choice([-1.0, 1.0])) * float(rng.uniform(0.90, 1.0))
+            pat[u, v] = weight
+
+    norm = float(np.linalg.norm(pat))
+    if norm > 1e-6:
+        pat /= norm
+    return pat
+
+
+def _compute_dct_texture_mask(dct_blocks: np.ndarray) -> np.ndarray:
+    ac_energy = np.abs(dct_blocks[:, 1:, :, 1:]).mean(axis=(1, 3))
+    mask = np.clip(ac_energy / 5.0, 0.95, 1.90)
+    return mask.astype(np.float32)
+
+
+def _encode_web_jpeg_bytes(img: Image.Image, quality: int = FIXED_WEB_QUALITY) -> bytes:
+    buf = io.BytesIO()
+    img.convert("RGB").save(buf, format="JPEG", quality=quality, subsampling=2, optimize=True)
+    return buf.getvalue()
+
+
+def _xor_stream_cipher(data: bytes, token: bytes, seed: int) -> bytes:
+    data_len = len(data)
+    if data_len == 0:
+        return b""
+
+    seed_bytes = seed.to_bytes(8, "big")
+    num_blocks = (data_len + 31) // 32
+
+    keystream = bytearray(num_blocks * 32)
+    for counter in range(num_blocks):
+        keystream[counter * 32 : (counter + 1) * 32] = hashlib.sha256(
+            token + seed_bytes + counter.to_bytes(4, "big")
+        ).digest()
+
+    data_arr = np.frombuffer(data, dtype=np.uint8)
+    key_arr = np.frombuffer(keystream, dtype=np.uint8)[:data_len]
+    return np.bitwise_xor(data_arr, key_arr).tobytes()
+
+
+def _compress_single_row(raw_row: bytes) -> tuple[bytes, str]:
+    row_hash = hashlib.sha256(raw_row).hexdigest()[:8]
+    comp_row = zlib.compress(raw_row, level=9)
+    return len(comp_row).to_bytes(4, "big") + comp_row, row_hash
+
+
+def _encode_rows_with_hashes(source_img: Image.Image) -> tuple[bytes, dict]:
+    rgba = ImageOps.exif_transpose(source_img).convert("RGBA")
+    w, h = rgba.size
+    arr = np.array(rgba, dtype=np.uint8)
+    raw_rows = [arr[y].tobytes() for y in range(h)]
+
+    worker_count = min(32, max(2, (os.cpu_count() or 4) * 2))
+    with ThreadPoolExecutor(max_workers=worker_count) as executor:
+        results = list(executor.map(_compress_single_row, raw_rows))
+
+    row_chunks = [res[0] for res in results]
+    row_hashes = [res[1] for res in results]
+
+    payload = b"".join(row_chunks)
+    meta = {
+        "src_width": int(w),
+        "src_height": int(h),
+        "row_hashes": row_hashes,
+    }
+    return payload, meta
+
+
+def _select_center_block_indices(gw: int, gh: int, needed_blocks: int, fraction: float = CENTER_FRACTION) -> np.ndarray:
+    total_blocks = gw * gh
+    if needed_blocks > total_blocks:
+        raise ValueError("Not enough blocks available in carrier image.")
+
+    target_w = max(1, int(round(gw * fraction)))
+    target_h = max(1, int(round(gh * fraction)))
+
+    while target_w * target_h < needed_blocks and (target_w < gw or target_h < gh):
+        if target_w < gw:
+            target_w += 1
+        if target_h < gh and target_w * target_h < needed_blocks:
+            target_h += 1
+
+    start_x = (gw - target_w) // 2
+    start_y = (gh - target_h) // 2
+    end_x = start_x + target_w
+    end_y = start_y + target_h
+
+    yy, xx = np.meshgrid(np.arange(start_y, end_y), np.arange(start_x, end_x), indexing="ij")
+    return (yy * gw + xx).ravel()
+
+
+def transform_to_carrier(source_img: Image.Image, carrier_img: Image.Image) -> tuple[Image.Image, bytes, dict]:
+    seed = secrets.randbelow(2**31 - 1) + 1
+    token = secrets.token_bytes(TOKEN_BYTES)
+    bs = FIXED_BLOCK_SIZE
+    dct_bs = bs // 2
+
+    car_rgb = prepare_rgb_image(carrier_img)
+    w, h = car_rgb.size
+    gw = w // bs
+    gh = h // bs
+    total_blocks = gw * gh
+
+    bits = np.unpackbits(np.frombuffer(token, dtype=np.uint8))
+    num_bits = len(bits)
+
+    repeats = MAX_REPEATS
+    needed_blocks = num_bits * repeats
+
+    if needed_blocks > total_blocks:
+        repeats = total_blocks // num_bits
+        if repeats < MIN_REPEATS:
+            min_side = int(np.ceil(np.sqrt(num_bits * MIN_REPEATS))) * bs
+            raise ValueError(
+                f"Carrier image is too small (at least {min_side}x{min_side} px required)."
+            )
+        needed_blocks = num_bits * repeats
+
+    payload, row_meta = _encode_rows_with_hashes(source_img)
+    encrypted_payload = _xor_stream_cipher(payload, token, seed)
+
+    cw = gw * bs
+    ch = gh * bs
+    offset_x = (w - cw) // 2
+    offset_y = (h - ch) // 2
+
+    ycbcr_arr = np.array(car_rgb.convert("YCbCr"), dtype=np.float32)
+    y_plane = ycbcr_arr[:, :, 0]
+    y_crop = y_plane[offset_y : offset_y + ch, offset_x : offset_x + cw]
+
+    ll, lh, hl, hh = _dwt2_haar_forward(y_crop)
+
+    ll_blocks = ll.reshape(gh, dct_bs, gw, dct_bs)
+    dct_mat = _dct_matrix(dct_bs)
+    dct_blocks = np.einsum("ij,gjwk,lk->giwl", dct_mat, ll_blocks, dct_mat)
+
+    center_indices = _select_center_block_indices(gw, gh, needed_blocks, fraction=CENTER_FRACTION)
+    rng = np.random.default_rng(seed ^ 0x5A5A5A5A)
+    chosen_indices = rng.choice(center_indices, size=needed_blocks, replace=False)
+
+    block_signs = np.zeros(total_blocks, dtype=np.float32)
+    repeated_bits = np.repeat(np.where(bits == 1, 1.0, -1.0), repeats)
+    block_signs[chosen_indices] = repeated_bits
+    sign_grid = block_signs.reshape(gh, gw)
+
+    dct_pattern = _generate_dct_midband_pattern(dct_bs, seed)
+    texture_mask = _compute_dct_texture_mask(dct_blocks)
+
+    dct_mod = (
+        (sign_grid * texture_mask)[:, np.newaxis, :, np.newaxis]
+        * dct_pattern[np.newaxis, :, np.newaxis, :]
+        * FIXED_STRENGTH
+    )
+    dct_blocks_mod = dct_blocks + dct_mod
+
+    ll_blocks_mod = np.einsum("ji,gjwk,kl->giwl", dct_mat, dct_blocks_mod, dct_mat)
+    ll_mod = ll_blocks_mod.reshape(gh * dct_bs, gw * dct_bs)
+
+    y_crop_mod = _dwt2_haar_inverse(ll_mod, lh, hl, hh)
+    y_plane[offset_y : offset_y + ch, offset_x : offset_x + cw] = np.clip(y_crop_mod, 0.0, 255.0)
+    ycbcr_arr[:, :, 0] = y_plane
+
+    raw_img = Image.fromarray(np.clip(ycbcr_arr, 0, 255).astype(np.uint8), mode="YCbCr").convert("RGB")
+
+    jpeg_bytes = _encode_web_jpeg_bytes(raw_img, quality=FIXED_WEB_QUALITY)
+    web_img = Image.open(io.BytesIO(jpeg_bytes)).convert("RGB")
+
+    key_data = {
+        "version": 12,
+        "format": "hybrid-dwt-dct-row-hash-web-jpeg",
+        "seed": int(seed),
+        "block_size": FIXED_BLOCK_SIZE,
+        "dct_block_size": dct_bs,
+        "repeats": int(repeats),
+        "center_fraction": float(CENTER_FRACTION),
+        "token_bytes": TOKEN_BYTES,
+        "token_check": hashlib.sha256(token).hexdigest()[:12],
+        "grid_width": int(gw),
+        "grid_height": int(gh),
+        "offset_x": int(offset_x),
+        "offset_y": int(offset_y),
+        "crop_width": int(cw),
+        "crop_height": int(ch),
+        "carrier_width": int(w),
+        "carrier_height": int(h),
+        "needed_blocks": int(needed_blocks),
+        "encrypted_rows_b64": base64.b64encode(encrypted_payload).decode("ascii"),
+        **row_meta,
+    }
+    return web_img, jpeg_bytes, key_data
+
+
+class TransformApp:
+    def __init__(self, root: tk.Tk):
+        self.root = root
+        self.root.title("1. Web-JPEG Generator (Minimal-Block DWT + DCT in Center)")
+        self.root.geometry("980x600")
+
+        self.source_img: Image.Image | None = None
+        self.carrier_img: Image.Image | None = None
+        self.result_img: Image.Image | None = None
+        self.result_jpeg_bytes: bytes | None = None
+        self.current_key: dict | None = None
+        self._is_busy = False
+        self._refs = {}
+
+        top = tk.Frame(root, padx=10, pady=10)
+        top.pack(fill="x")
+
+        self.btn_src = tk.Button(top, text="1. Select Source Image", command=self.load_source)
+        self.btn_src.pack(side="left", padx=4)
+
+        self.btn_car = tk.Button(top, text="2. Select Carrier Image", command=self.load_carrier)
+        self.btn_car.pack(side="left", padx=4)
+
+        self.btn_conv = tk.Button(
+            top, text="3. Convert (Minimal Blocks)", command=self.convert, bg="#2b6cb0", fg="white"
+        )
+        self.btn_conv.pack(side="left", padx=12)
+
+        self.btn_save = tk.Button(top, text="4. Save (+ Key)", command=self.save)
+        self.btn_save.pack(side="left", padx=4)
+
+        self.info_var = tk.StringVar(
+            value="Ultra-compact token embedding (max. 384 blocks of 8x8 px in exact center) - supports arbitrarily large source images."
+        )
+        tk.Label(root, textvariable=self.info_var, fg="#333", anchor="w", padx=12).pack(fill="x")
+
+        grid = tk.Frame(root, padx=10, pady=10)
+        grid.pack(fill="both", expand=True)
+        grid.columnconfigure((0, 1, 2), weight=1)
+        grid.rowconfigure(0, weight=1)
+
+        self.c_src = self._make_canvas(grid, 0, "Source Image (Original - also 4K/8K+)")
+        self.c_car = self._make_canvas(grid, 1, "Carrier Image")
+        self.c_res = self._make_canvas(grid, 2, "Web-JPEG Result (DWT+DCT)")
+
+    def _make_canvas(self, parent, col, title):
+        f = tk.Frame(parent)
+        f.grid(row=0, column=col, sticky="nsew", padx=5)
+        tk.Label(f, text=title, font=("TkDefaultFont", 10, "bold")).pack(anchor="w")
+        c = tk.Canvas(f, bg="#222")
+        c.pack(fill="both", expand=True)
+        return c
+
+    def _set_busy(self, busy: bool, text: str | None = None):
+        self._is_busy = busy
+        state = "disabled" if busy else "normal"
+        self.btn_src.config(state=state)
+        self.btn_car.config(state=state)
+        self.btn_conv.config(state=state)
+        self.btn_save.config(state=state)
+        if text is not None:
+            self.info_var.set(text)
+
+    def _show(self, canvas, img, key):
+        canvas.update_idletasks()
+        w = max(150, canvas.winfo_width() - 10)
+        h = max(150, canvas.winfo_height() - 10)
+        p = img.copy()
+        p.thumbnail((w, h), Image.Resampling.LANCZOS)
+        ph = ImageTk.PhotoImage(p)
+        self._refs[key] = ph
+        canvas.delete("all")
+        canvas.create_image(canvas.winfo_width() // 2, canvas.winfo_height() // 2, image=ph)
+
+    def load_source(self):
+        if self._is_busy:
+            return
+        p = filedialog.askopenfilename(filetypes=[("Images", "*.png *.jpg *.jpeg *.bmp *.webp *.tif *.tiff")])
+        if p:
+            with Image.open(p) as raw:
+                self.source_img = ImageOps.exif_transpose(raw).convert("RGBA")
+            self._show(self.c_src, self.source_img, "src")
+
+    def load_carrier(self):
+        if self._is_busy:
+            return
+        p = filedialog.askopenfilename(filetypes=[("Images", "*.png *.jpg *.jpeg *.bmp *.webp *.tif *.tiff")])
+        if p:
+            with Image.open(p) as raw:
+                self.carrier_img = prepare_rgb_image(raw)
+            self._show(self.c_car, self.carrier_img, "car")
+
+    def convert(self):
+        if self._is_busy:
+            return
+        if not self.source_img or not self.carrier_img:
+            messagebox.showwarning("Notice", "Please select both source image and carrier image first.")
+            return
+
+        self._set_busy(True, "Embedding compact token in center & encoding source image rows...")
+        src_copy = self.source_img.copy()
+        car_copy = self.carrier_img.copy()
+
+        def _worker():
+            try:
+                res_img, jpeg_bytes, key_data = transform_to_carrier(src_copy, car_copy)
+                self.root.after(0, lambda: self._on_convert_done(res_img, jpeg_bytes, key_data))
+            except Exception as exc:
+                self.root.after(0, lambda e=exc: self._on_error(e))
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _on_convert_done(self, res_img: Image.Image, jpeg_bytes: bytes, key_data: dict):
+        self.result_img = res_img
+        self.result_jpeg_bytes = jpeg_bytes
+        self.current_key = key_data
+        self._show(self.c_res, self.result_img, "res")
+        self._set_busy(
+            False,
+            f"Done! {key_data['src_width']}x{key_data['src_height']} px source image encoded | "
+            f"Only {key_data['needed_blocks']} blocks (8x8 px) used in center.",
+        )
+
+    def _on_error(self, exc: Exception):
+        self._set_busy(False, f"Error: {exc}")
+        messagebox.showerror("Error", str(exc))
+
+    def save(self):
+        if self._is_busy:
+            return
+        if not self.result_img or not self.result_jpeg_bytes or not self.current_key:
+            messagebox.showwarning("Notice", "Please convert first.")
+            return
+        p = filedialog.asksaveasfilename(defaultextension=".jpg", filetypes=[("Web-JPEG", "*.jpg *.jpeg")])
+        if p:
+            key_to_save = dict(self.current_key)
+            key_to_save["saved_filename"] = os.path.basename(p)
+            with open(p, "wb") as f:
+                f.write(self.result_jpeg_bytes)
+
+            key_path = os.path.splitext(p)[0] + "_key.json"
+            with open(key_path, "w", encoding="utf-8") as f:
+                json.dump(key_to_save, f, indent=2, ensure_ascii=False)
+
+            messagebox.showinfo("Saved", f"Web-JPEG saved:\n{p}\n\nKey saved:\n{key_path}")
+
+
+if __name__ == "__main__":
+    root = tk.Tk()
+    TransformApp(root)
+    root.mainloop()

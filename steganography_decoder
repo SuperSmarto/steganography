@@ -1,0 +1,573 @@
+import base64
+from concurrent.futures import ThreadPoolExecutor
+import hashlib
+import json
+import os
+import threading
+import tkinter as tk
+from tkinter import filedialog, messagebox
+import zlib
+import numpy as np
+from PIL import Image, ImageOps, ImageTk
+
+
+def prepare_carrier_image(img: Image.Image, target_size: tuple[int, int] | None = None) -> Image.Image:
+    normalized = ImageOps.exif_transpose(img)
+
+    if normalized.mode in ("RGBA", "LA") or (normalized.mode == "P" and "transparency" in normalized.info):
+        rgba = normalized.convert("RGBA")
+        background = Image.new("RGBA", rgba.size, (128, 128, 128, 255))
+        rgb = Image.alpha_composite(background, rgba).convert("RGB")
+    elif normalized.mode != "RGB":
+        rgb = normalized.convert("RGB")
+    else:
+        rgb = normalized.copy()
+
+    if target_size is not None and rgb.size != target_size:
+        rgb = rgb.resize(target_size, Image.Resampling.LANCZOS)
+
+    return rgb
+
+
+def _dct_matrix(n: int) -> np.ndarray:
+    k = np.arange(n, dtype=np.float32)[:, np.newaxis]
+    i = np.arange(n, dtype=np.float32)[np.newaxis, :]
+    mat = np.cos(np.pi * (2.0 * i + 1.0) * k / (2.0 * n))
+    mat[0, :] *= 1.0 / np.sqrt(2.0)
+    mat *= np.sqrt(2.0 / n)
+    return mat
+
+
+def _dwt2_haar_ll(img_2d: np.ndarray) -> np.ndarray:
+    a = img_2d[0::2, 0::2]
+    b = img_2d[0::2, 1::2]
+    c = img_2d[1::2, 0::2]
+    d = img_2d[1::2, 1::2]
+    return (a + b + c + d) * 0.5
+
+
+def _generate_dct_midband_pattern(dct_size: int, seed: int) -> np.ndarray:
+    rng = np.random.default_rng(seed)
+    pat = np.zeros((dct_size, dct_size), dtype=np.float32)
+
+    low_mid_coords = [(0, 1), (1, 0), (1, 1), (0, 2), (2, 0)]
+    for u, v in low_mid_coords:
+        if u < dct_size and v < dct_size:
+            weight = float(rng.choice([-1.0, 1.0])) * float(rng.uniform(0.90, 1.0))
+            pat[u, v] = weight
+
+    norm = float(np.linalg.norm(pat))
+    if norm > 1e-6:
+        pat /= norm
+    return pat
+
+
+def _extract_token_from_lum(
+    lum: np.ndarray,
+    dct_pattern: np.ndarray,
+    dct_mat: np.ndarray,
+    dct_bs: int,
+    gw: int,
+    gh: int,
+    cw: int,
+    ch: int,
+    offset_x: int,
+    offset_y: int,
+    chosen_indices: np.ndarray,
+    needed_bits: int,
+    repeats: int,
+    token_bytes: int,
+    token_check: str,
+) -> bytes | None:
+    h, w = lum.shape
+    if offset_x < 0 or offset_y < 0 or offset_x + cw > w or offset_y + ch > h:
+        return None
+
+    y_crop = lum[offset_y : offset_y + ch, offset_x : offset_x + cw]
+
+    ll = _dwt2_haar_ll(y_crop)
+
+    ll_blocks = ll.reshape(gh, dct_bs, gw, dct_bs)
+    dct_blocks = np.einsum("ij,gjwk,lk->giwl", dct_mat, ll_blocks, dct_mat)
+
+    dct_ac = dct_blocks.copy()
+    dct_ac[:, 0, :, 0] = 0.0
+    ac_norm = np.linalg.norm(dct_ac, axis=(1, 3)) + 1e-5
+    pat_view = dct_pattern[np.newaxis, :, np.newaxis, :]
+    corr = ((dct_ac * pat_view).sum(axis=(1, 3)) / ac_norm).reshape(-1)
+
+    ordered_corr = corr[chosen_indices].reshape(needed_bits, repeats)
+    bit_scores = ordered_corr.sum(axis=1)
+    bits = (bit_scores >= 0).astype(np.uint8)
+    token = np.packbits(bits).tobytes()[:token_bytes]
+
+    if hashlib.sha256(token).hexdigest()[:12] == token_check:
+        return token
+    return None
+
+
+def _find_token_resilient(
+    rgb: Image.Image,
+    dct_pattern: np.ndarray,
+    dct_mat: np.ndarray,
+    dct_bs: int,
+    gw: int,
+    gh: int,
+    cw: int,
+    ch: int,
+    base_ox: int,
+    base_oy: int,
+    carrier_w: int,
+    carrier_h: int,
+    chosen_indices: np.ndarray,
+    needed_bits: int,
+    repeats: int,
+    token_bytes: int,
+    token_check: str,
+) -> bytes:
+    lum = np.asarray(rgb.convert("YCbCr"), dtype=np.float32)[:, :, 0]
+
+    for dy in (0, 1, -1):
+        for dx in (0, 1, -1):
+            token = _extract_token_from_lum(
+                lum,
+                dct_pattern,
+                dct_mat,
+                dct_bs,
+                gw,
+                gh,
+                cw,
+                ch,
+                base_ox + dx,
+                base_oy + dy,
+                chosen_indices,
+                needed_bits,
+                repeats,
+                token_bytes,
+                token_check,
+            )
+            if token is not None:
+                return token
+
+    candidate_offsets: list[tuple[int, int]] = []
+    for radius in range(2, 17):
+        for dy in range(-radius, radius + 1):
+            for dx in range(-radius, radius + 1):
+                if max(abs(dx), abs(dy)) == radius:
+                    candidate_offsets.append((base_ox + dx, base_oy + dy))
+
+    worker_count = min(32, max(2, (os.cpu_count() or 4) * 2))
+    with ThreadPoolExecutor(max_workers=worker_count) as executor:
+        futures = [
+            executor.submit(
+                _extract_token_from_lum,
+                lum,
+                dct_pattern,
+                dct_mat,
+                dct_bs,
+                gw,
+                gh,
+                cw,
+                ch,
+                ox,
+                oy,
+                chosen_indices,
+                needed_bits,
+                repeats,
+                token_bytes,
+                token_check,
+            )
+            for ox, oy in candidate_offsets
+        ]
+        for fut in futures:
+            res = fut.result()
+            if res is not None:
+                return res
+
+    scale_deltas = [-2, -1, 1, 2, -4, 4, -6, 6, -8, 8]
+    for dw in scale_deltas:
+        for dh in scale_deltas:
+            test_w = carrier_w + dw
+            test_h = carrier_h + dh
+            if test_w < cw or test_h < ch:
+                continue
+            resized = rgb.resize((test_w, test_h), Image.Resampling.LANCZOS)
+            r_lum = np.asarray(resized.convert("YCbCr"), dtype=np.float32)[:, :, 0]
+            for dy in range(-3, 4):
+                for dx in range(-3, 4):
+                    res = _extract_token_from_lum(
+                        r_lum,
+                        dct_pattern,
+                        dct_mat,
+                        dct_bs,
+                        gw,
+                        gh,
+                        cw,
+                        ch,
+                        base_ox + dx,
+                        base_oy + dy,
+                        chosen_indices,
+                        needed_bits,
+                        repeats,
+                        token_bytes,
+                        token_check,
+                    )
+                    if res is not None:
+                        return res
+
+    raise ValueError(
+        "Token not found in DWT+DCT frequency domain. Please check the carrier image and "
+        "matching key file."
+    )
+
+
+def _select_center_block_indices(gw: int, gh: int, needed_blocks: int, fraction: float) -> np.ndarray:
+    total_blocks = gw * gh
+    if needed_blocks > total_blocks:
+        raise ValueError("Not enough blocks available in carrier image.")
+
+    target_w = max(1, int(round(gw * fraction)))
+    target_h = max(1, int(round(gh * fraction)))
+
+    while target_w * target_h < needed_blocks and (target_w < gw or target_h < gh):
+        if target_w < gw:
+            target_w += 1
+        if target_h < gh and target_w * target_h < needed_blocks:
+            target_h += 1
+
+    start_x = (gw - target_w) // 2
+    start_y = (gh - target_h) // 2
+    end_x = start_x + target_w
+    end_y = start_y + target_h
+
+    yy, xx = np.meshgrid(np.arange(start_y, end_y), np.arange(start_x, end_x), indexing="ij")
+    return (yy * gw + xx).ravel()
+
+
+def _xor_stream_cipher(data: bytes, token: bytes, seed: int) -> bytes:
+    data_len = len(data)
+    if data_len == 0:
+        return b""
+
+    seed_bytes = seed.to_bytes(8, "big")
+    num_blocks = (data_len + 31) // 32
+
+    keystream = bytearray(num_blocks * 32)
+    for counter in range(num_blocks):
+        keystream[counter * 32 : (counter + 1) * 32] = hashlib.sha256(
+            token + seed_bytes + counter.to_bytes(4, "big")
+        ).digest()
+
+    data_arr = np.frombuffer(data, dtype=np.uint8)
+    key_arr = np.frombuffer(keystream, dtype=np.uint8)[:data_len]
+    return np.bitwise_xor(data_arr, key_arr).tobytes()
+
+
+def _decode_single_row(args: tuple[int, bytes, str, int]) -> tuple[int, np.ndarray]:
+    y, comp_row, expected_hash, src_w = args
+    try:
+        raw_row = zlib.decompress(comp_row)
+    except zlib.error as exc:
+        raise ValueError(f"Row {y + 1} could not be decompressed.") from exc
+
+    actual_hash = hashlib.sha256(raw_row).hexdigest()[:8]
+    if actual_hash != expected_hash:
+        raise ValueError(f"Hash verification failed in pixel row {y + 1} ({actual_hash} != {expected_hash}).")
+
+    expected_bytes = src_w * 4
+    if len(raw_row) != expected_bytes:
+        raise ValueError(f"Row {y + 1} has invalid byte length ({len(raw_row)} != {expected_bytes}).")
+
+    row_arr = np.frombuffer(raw_row, dtype=np.uint8).reshape(src_w, 4)
+    return y, row_arr
+
+
+def decode_from_carrier(encoded_img: Image.Image, key_data: dict) -> Image.Image:
+    if key_data.get("format") != "hybrid-dwt-dct-row-hash-web-jpeg":
+        raise ValueError(
+            "This key does not belong to the current DWT+DCT format (hybrid-dwt-dct-row-hash-web-jpeg)."
+        )
+
+    bs = int(key_data["block_size"])
+    dct_bs = int(key_data.get("dct_block_size", bs // 2))
+    gw = int(key_data["grid_width"])
+    gh = int(key_data["grid_height"])
+    cw = int(key_data["crop_width"])
+    ch = int(key_data["crop_height"])
+    offset_x = int(key_data["offset_x"])
+    offset_y = int(key_data["offset_y"])
+    carrier_w = int(key_data["carrier_width"])
+    carrier_h = int(key_data["carrier_height"])
+    center_fraction = float(key_data["center_fraction"])
+    seed = int(key_data["seed"])
+    repeats = int(key_data["repeats"])
+    token_bytes = int(key_data["token_bytes"])
+    token_check = key_data["token_check"]
+    src_w = int(key_data["src_width"])
+    src_h = int(key_data["src_height"])
+    row_hashes = key_data["row_hashes"]
+
+    rgb = prepare_carrier_image(encoded_img, target_size=(carrier_w, carrier_h))
+    dct_pattern = _generate_dct_midband_pattern(dct_bs, seed)
+    dct_mat = _dct_matrix(dct_bs)
+
+    needed_bits = token_bytes * 8
+    needed_blocks = needed_bits * repeats
+    rng = np.random.default_rng(seed ^ 0x5A5A5A5A)
+
+    center_indices = _select_center_block_indices(gw, gh, needed_blocks, fraction=center_fraction)
+    chosen_indices = rng.choice(center_indices, size=needed_blocks, replace=False)
+
+    token = _find_token_resilient(
+        rgb=rgb,
+        dct_pattern=dct_pattern,
+        dct_mat=dct_mat,
+        dct_bs=dct_bs,
+        gw=gw,
+        gh=gh,
+        cw=cw,
+        ch=ch,
+        base_ox=offset_x,
+        base_oy=offset_y,
+        carrier_w=carrier_w,
+        carrier_h=carrier_h,
+        chosen_indices=chosen_indices,
+        needed_bits=needed_bits,
+        repeats=repeats,
+        token_bytes=token_bytes,
+        token_check=token_check,
+    )
+
+    encrypted_payload = base64.b64decode(key_data["encrypted_rows_b64"])
+    raw_bytes = _xor_stream_cipher(encrypted_payload, token, seed)
+
+    tasks: list[tuple[int, bytes, str, int]] = []
+    offset = 0
+    for y in range(src_h):
+        if offset + 4 > len(raw_bytes):
+            raise ValueError(f"Data stream truncated at row {y + 1}.")
+        comp_len = int.from_bytes(raw_bytes[offset : offset + 4], "big")
+        offset += 4
+
+        if offset + comp_len > len(raw_bytes):
+            raise ValueError(f"Incomplete pixel row at row {y + 1}.")
+        comp_row = raw_bytes[offset : offset + comp_len]
+        offset += comp_len
+
+        tasks.append((y, comp_row, row_hashes[y], src_w))
+
+    out_arr = np.zeros((src_h, src_w, 4), dtype=np.uint8)
+    worker_count = min(32, max(2, (os.cpu_count() or 4) * 2))
+
+    with ThreadPoolExecutor(max_workers=worker_count) as executor:
+        for y, row_arr in executor.map(_decode_single_row, tasks):
+            out_arr[y] = row_arr
+
+    return Image.fromarray(out_arr, mode="RGBA")
+
+
+class DecoderApp:
+    def __init__(self, root: tk.Tk):
+        self.root = root
+        self.root.title("2. Decoder - Multi-Thread DWT+DCT Image Reconstruction")
+        self.root.geometry("980x600")
+
+        self.carrier_img: Image.Image | None = None
+        self.key_data: dict | None = None
+        self.decoded_img: Image.Image | None = None
+        self._is_busy = False
+        self._refs = {}
+
+        top = tk.Frame(root, padx=10, pady=10)
+        top.pack(fill="x")
+
+        self.btn_load_car = tk.Button(top, text="1. Select Carrier Image", command=self.load_carrier)
+        self.btn_load_car.pack(side="left", padx=4)
+
+        self.btn_load_key = tk.Button(top, text="2. Select Key (.json)", command=self.load_key)
+        self.btn_load_key.pack(side="left", padx=4)
+
+        self.btn_decode = tk.Button(
+            top, text="3. Decode (Multi-Thread)", command=self.decode, bg="#2b6cb0", fg="white"
+        )
+        self.btn_decode.pack(side="left", padx=12)
+
+        self.btn_save = tk.Button(top, text="4. Save Original Image (PNG)", command=self.save)
+        self.btn_save.pack(side="left", padx=4)
+
+        self.status_var = tk.StringVar(
+            value="Ready. Please select carrier image and key file (supports 4K/8K+ source images)."
+        )
+        tk.Label(root, textvariable=self.status_var, fg="#333", anchor="w", padx=12).pack(fill="x")
+
+        grid = tk.Frame(root, padx=10, pady=10)
+        grid.pack(fill="both", expand=True)
+        grid.columnconfigure((0, 1), weight=1)
+        grid.rowconfigure(0, weight=1)
+
+        self.c_car = self._make_canvas(grid, 0, "Normalized Carrier Image (RGB)")
+        self.c_dec = self._make_canvas(grid, 1, "Reconstructed Original Image (All Row Hashes OK)")
+
+    def _make_canvas(self, parent, col, title):
+        f = tk.Frame(parent)
+        f.grid(row=0, column=col, sticky="nsew", padx=6)
+        tk.Label(f, text=title, font=("TkDefaultFont", 10, "bold")).pack(anchor="w")
+        c = tk.Canvas(f, bg="#222")
+        c.pack(fill="both", expand=True)
+        return c
+
+    def _set_busy(self, busy: bool, status_text: str | None = None):
+        self._is_busy = busy
+        state = "disabled" if busy else "normal"
+        self.btn_load_car.config(state=state)
+        self.btn_load_key.config(state=state)
+        self.btn_decode.config(state=state)
+        self.btn_save.config(state=state)
+        if status_text is not None:
+            self.status_var.set(status_text)
+
+    def _show(self, canvas, img, key):
+        canvas.update_idletasks()
+        w = max(180, canvas.winfo_width() - 10)
+        h = max(180, canvas.winfo_height() - 10)
+        p = img.copy()
+        p.thumbnail((w, h), Image.Resampling.LANCZOS)
+        ph = ImageTk.PhotoImage(p)
+        self._refs[key] = ph
+        canvas.delete("all")
+        canvas.create_image(canvas.winfo_width() // 2, canvas.winfo_height() // 2, image=ph)
+
+    def load_carrier(self):
+        if self._is_busy:
+            return
+        p = filedialog.askopenfilename(filetypes=[("Images", "*.jpg *.jpeg *.png *.bmp *.webp *.tif *.tiff")])
+        if not p:
+            return
+
+        self._set_busy(True, "Converting carrier image to standardized RGB format...")
+
+        def _worker():
+            try:
+                with Image.open(p) as raw_img:
+                    prepared = prepare_carrier_image(raw_img)
+                self.root.after(0, lambda img=prepared: self._on_carrier_loaded(p, img))
+            except Exception as exc:
+                self.root.after(
+                    0, lambda e=exc: self._on_worker_error("Error loading image", e, silent=False)
+                )
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _on_carrier_loaded(self, path: str, prepared_img: Image.Image):
+        self.carrier_img = prepared_img
+        self._show(self.c_car, self.carrier_img, "car")
+        self._set_busy(
+            False,
+            f"Carrier image loaded & converted to RGB ({prepared_img.size[0]}x{prepared_img.size[1]} px).",
+        )
+
+        auto_key = os.path.splitext(path)[0] + "_key.json"
+        if not os.path.exists(auto_key):
+            auto_key = os.path.splitext(path)[0] + "_schluessel.json"
+        if os.path.exists(auto_key):
+            self._load_key_from_path(auto_key)
+        if self.key_data is not None:
+            self.status_var.set(
+                f"Ready: Carrier image ({prepared_img.size[0]}x{prepared_img.size[1]} px) & key loaded. "
+                "Click '3. Decode' now."
+            )
+
+    def load_key(self):
+        if self._is_busy:
+            return
+        p = filedialog.askopenfilename(filetypes=[("Key file", "*.json")])
+        if p:
+            self._load_key_from_path(p)
+            if self.carrier_img is not None and self.key_data is not None:
+                self.status_var.set(
+                    f"Ready: Carrier image & key ({os.path.basename(p)}) loaded. "
+                    "Click '3. Decode' now."
+                )
+
+    def _load_key_from_path(self, path: str):
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                self.key_data = json.load(f)
+            src_w = self.key_data.get("src_width", "?")
+            src_h = self.key_data.get("src_height", "?")
+            blocks = self.key_data.get("needed_blocks", "?")
+            self.status_var.set(
+                f"Key loaded: {os.path.basename(path)}  |  Target image: {src_w}x{src_h} px ({blocks} token blocks)"
+            )
+        except Exception as e:
+            self.key_data = None
+            messagebox.showerror("Error", str(e))
+
+    def decode(self, silent: bool = False):
+        if self._is_busy:
+            return
+        if not self.carrier_img or not self.key_data:
+            if not silent:
+                messagebox.showwarning("Notice", "Please load both carrier image and key file first.")
+            return
+
+        self._set_busy(True, "Searching for compact token in center & reconstructing all image rows...")
+        carrier_copy = self.carrier_img.copy()
+        key_copy = dict(self.key_data)
+
+        def _worker():
+            try:
+                result = decode_from_carrier(carrier_copy, key_copy)
+                self.root.after(0, lambda img=result: self._on_decode_success(img))
+            except Exception as exc:
+                self.root.after(
+                    0, lambda e=exc: self._on_worker_error("Decoding Error", e, silent=silent)
+                )
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _on_decode_success(self, result_img: Image.Image):
+        self.decoded_img = result_img
+        self._show(self.c_dec, self.decoded_img, "dec")
+        self._set_busy(
+            False,
+            f"All {self.decoded_img.size[1]} row hashes verified! "
+            f"Resolution: {self.decoded_img.size[0]}x{self.decoded_img.size[1]} px.",
+        )
+
+    def _on_worker_error(self, title: str, exc: Exception, silent: bool):
+        self._set_busy(False, f"Error: {exc}")
+        if not silent:
+            messagebox.showerror(title, str(exc))
+
+    def save(self):
+        if self._is_busy:
+            return
+        if not self.decoded_img:
+            messagebox.showwarning("Notice", "There is no decoded image yet.")
+            return
+        p = filedialog.asksaveasfilename(defaultextension=".png", filetypes=[("PNG (lossless)", "*.png")])
+        if p:
+            self._set_busy(True, "Saving lossless PNG...")
+            img_to_save = self.decoded_img.copy()
+
+            def _worker():
+                try:
+                    img_to_save.save(p, format="PNG")
+                    self.root.after(0, lambda path=p: self._on_save_success(path))
+                except Exception as exc:
+                    self.root.after(
+                        0, lambda e=exc: self._on_worker_error("Save Error", e, silent=False)
+                    )
+
+            threading.Thread(target=_worker, daemon=True).start()
+
+    def _on_save_success(self, path: str):
+        self._set_busy(False, f"Saved: {os.path.basename(path)}")
+        messagebox.showinfo("Saved", f"Pixel-accurate original image saved:\n{path}")
+
+
+if __name__ == "__main__":
+    root = tk.Tk()
+    DecoderApp(root)
+    root.mainloop()
